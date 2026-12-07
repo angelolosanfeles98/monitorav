@@ -1,36 +1,57 @@
 import os
 import json
 from datetime import datetime, timezone, timedelta
+import requests
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
 
 API_SECRET = os.environ.get("API_SECRET", "minha_chave_123")
-CACHE_FILE = os.environ.get("CACHE_FILE", "avatars_cache.json")
+REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+REDIS_KEY = "sl_avatar_monitor_state"
+
 BR_TZ = timezone(timedelta(hours=-3))
+MEMORY_STATE = {
+    "last_sync": "Aguardando primeiro envio do SL...",
+    "avatars": {}
+}
 
-LAST_SYNC = "Aguardando primeiro envio do SL..."
 
-
-def load_cache():
-    if os.path.exists(CACHE_FILE):
+def load_state():
+    if REDIS_URL and REDIS_TOKEN:
         try:
-            with open(CACHE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+            r = requests.get(
+                f"{REDIS_URL}/get/{REDIS_KEY}",
+                headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
+                timeout=8
+            )
+            if r.status_code == 200:
+                raw = r.json().get("result")
+                if raw:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and "avatars" in parsed:
+                        return parsed
         except Exception:
             pass
-    return {}
+    return MEMORY_STATE
 
 
-def save_cache(data):
-    try:
-        with open(CACHE_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+def save_state(state):
+    MEMORY_STATE["last_sync"] = state.get("last_sync", MEMORY_STATE["last_sync"])
+    MEMORY_STATE["avatars"] = state.get("avatars", {})
 
+    if REDIS_URL and REDIS_TOKEN:
+        try:
+            requests.post(
+                f"{REDIS_URL}/set/{REDIS_KEY}",
+                headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
+                json=json.dumps(state, ensure_ascii=False),
+                timeout=8
+            )
+        except Exception:
+            pass
 
-AVATARS_DB = load_cache()
 
 HTML_PAGE = """
 <!DOCTYPE html>
@@ -38,7 +59,7 @@ HTML_PAGE = """
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Monitor SL - Status Automático</title>
+<title>Monitor SL - Status Automático (Vercel)</title>
 <style>
   body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }
   .container { max-width: 1000px; margin: 0 auto; }
@@ -114,8 +135,8 @@ async function fetchStatus() {
   try {
     const res = await fetch('/api/status');
     const json = await res.json();
-    allData = json.avatars;
-    document.getElementById('syncInfo').textContent = 'Último sync SL: ' + json.last_sync;
+    allData = json.avatars || [];
+    document.getElementById('syncInfo').textContent = 'Último sync SL: ' + (json.last_sync || '-');
     render();
   } catch (e) {
     console.error(e);
@@ -169,9 +190,10 @@ def get_uuids():
     if request.args.get("secret") != API_SECRET:
         return jsonify({"error": "unauthorized"}), 401
 
-    # Retorna texto plano "nome=uuid\n" para o LSL ler sem estourar memória JSON
+    state = load_state()
+    avatars = state.get("avatars", {})
     lines = []
-    for item in AVATARS_DB.values():
+    for item in avatars.values():
         u = item.get("uuid", "")
         if u and u != "00000000-0000-0000-0000-000000000000":
             lines.append(f"{item['name']}={u}")
@@ -180,41 +202,44 @@ def get_uuids():
 
 @app.route("/api/sl-sync", methods=["POST"])
 def sl_sync():
-    global LAST_SYNC
     data = request.get_json(silent=True) or {}
     if data.get("secret") != API_SECRET:
         return jsonify({"error": "unauthorized"}), 401
 
+    state = load_state()
+    avatars = state.get("avatars", {})
+
     now_br = datetime.now(BR_TZ).strftime("%d/%m/%Y %H:%M:%S")
-    LAST_SYNC = data.get("updated_at") or now_br
+    last_sync = data.get("updated_at") or now_br
 
     for item in data.get("avatars", []):
         name = item.get("name", "").strip()
         if not name:
             continue
         key_id = name.lower()
-        prev = AVATARS_DB.get(key_id, {})
+        prev = avatars.get(key_id, {})
         uuid_val = item.get("uuid") or prev.get("uuid", "")
 
-        AVATARS_DB[key_id] = {
+        avatars[key_id] = {
             "name": name,
             "uuid": uuid_val,
             "online": int(item.get("online", 0)),
             "checked_at": now_br
         }
 
-    save_cache(AVATARS_DB)
-    return jsonify({"ok": True, "total": len(AVATARS_DB)})
+    new_state = {
+        "last_sync": last_sync,
+        "avatars": avatars
+    }
+    save_state(new_state)
+    return jsonify({"ok": True, "total": len(avatars)})
 
 
 @app.route("/api/status", methods=["GET"])
 def get_status():
+    state = load_state()
+    avatars = list(state.get("avatars", {}).values())
     return jsonify({
-        "last_sync": LAST_SYNC,
-        "avatars": list(AVATARS_DB.values())
+        "last_sync": state.get("last_sync", "Aguardando primeiro envio do SL..."),
+        "avatars": avatars
     })
-
-
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 5000))
-    app.run(host="0.0.0.0", port=port)
